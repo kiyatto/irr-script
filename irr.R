@@ -1,0 +1,348 @@
+# Calculates IRR between the labels in 2 csv files.
+# For differences, prompts user to manually input whether the diff is equivalent or not.
+
+# Note: this script was designed by Kat Ong and implemented with the help of Claude and R documentation
+
+suppressPackageStartupMessages({
+  library(tidyverse)
+})
+
+IRR_TARGET    <- 0.85  # threshold for codes that meet IRR
+IOU_AUTO_YES  <- 0.80  # if overlap > this, automatic match
+IOU_AUTO_NO   <- 0.20  # if overlap <  this, automatic discrepancy
+DECISIONS_CSV <- "irr_decisions.csv"
+RESULTS_XLSX  <- "irr_results.xlsx"
+
+
+# check args / usage
+args <- commandArgs(trailingOnly = TRUE)
+if (length(args) != 2) {
+  stop("Usage: Rscript irr.R file1.csv file2.csv")
+}
+
+f1 <- args[1]
+f2 <- args[2]
+
+# verify csv file type
+is_csv_ext <- function(file_path) {
+  tolower(tools::file_ext(file_path)) == "csv"
+}
+stopifnot(is_csv_ext(f1), is_csv_ext(f2), file.exists(f1), file.exists(f2))
+
+
+# does a pass over a cell, removing markup and
+# collecting all coded intervals [start, end] in the clean text
+OPEN_RE <- "^\\[\\s*([A-Za-z][A-Za-z0-9_-]*)\\s*:\\s*"
+TRIM_RE <- "[[:space:][:punct:]]"
+
+parse_cell <- function(txt) {
+  if (is.na(txt) || txt == "") {
+    return(list(clean = "", segs = NULL, ok = TRUE))
+  }
+  chars <- strsplit(txt, "")[[1]]
+  n <- length(chars)
+  out <- character(n)
+  k <- 0L  # ct clean chars
+  st_code  <- character(0)  # stack
+  st_start <- integer(0)
+  segs <- list()
+  i <- 1L
+  
+  while (i <= n) {
+    ch <- chars[i]
+    
+    if (ch == "[") {
+      rest <- paste(chars[i:min(n, i + 200L)], collapse = "")
+      mm   <- regmatches(rest, regexec(OPEN_RE, rest))[[1]]
+      
+      if (length(mm) > 0) {
+        st_code  <- c(st_code, tolower(mm[2]))
+        st_start <- c(st_start, k + 1L)
+        i <- i + nchar(mm[1])
+        next
+      }
+    } else if (ch == "]" && length(st_code) > 0) {  # pop this interval
+      s <- st_start[length(st_start)]
+      e <- k
+      code <- st_code[length(st_code)]
+      st_code  <- st_code[-length(st_code)]
+      st_start <- st_start[-length(st_start)]
+      
+      # trim whitespace + punct
+      while (s <= e && grepl(TRIM_RE, out[s])) s <- s + 1L
+      while (e >= s && grepl(TRIM_RE, out[e])) e <- e - 1L
+      if (e >= s) {
+        segs[[length(segs) + 1]] <- tibble(
+          code = code, start = s, end = e,
+          text = paste(out[s:e], collapse = "")
+        )
+      }
+      i <- i + 1L
+      next
+    }
+    
+    k <- k + 1L
+    out[k] <- ch
+    i <- i + 1L
+  }
+  
+  list(
+    clean = paste(out[seq_len(k)], collapse = ""),
+    segs  = if (length(segs)) bind_rows(segs) else NULL,
+    ok    = length(st_code) == 0  # whether there are unbalanced brackets left
+  )
+}
+
+# runs parse_cell() on all cells in the file
+# and constructs a table of intervals + a table of the clean text w/out markup
+parse_file <- function(path) {
+  df <- read_csv(path, col_types = cols(.default = col_character()),
+                 na = character(), name_repair = "minimal", show_col_types = FALSE)
+  questions <- make.unique(names(df))
+  segs <- list(); cleans <- list()
+  
+  for (j in seq_along(df)) {
+    for (r in seq_len(nrow(df))) {
+      p <- parse_cell(df[[j]][r])
+      cleans[[length(cleans) + 1]] <- tibble(
+        question = questions[j], respondent = r, clean = p$clean, ok = p$ok)
+      if (!is.null(p$segs)) {
+        segs[[length(segs) + 1]] <- mutate(p$segs, question = questions[j], respondent = r)
+      }
+    }
+  }
+  
+  list(
+    questions = questions,
+    nrow = nrow(df),
+    segs = if (length(segs)) bind_rows(segs) else
+      tibble(code = character(), start = integer(), end = integer(),
+             text = character(), question = character(), respondent = integer()),
+    cleans = bind_rows(cleans)
+  )
+}
+
+
+
+p1 <- parse_file(f1)
+p2 <- parse_file(f2)
+
+
+# validity checks
+if (length(p1$questions) != length(p2$questions) || p1$nrow != p2$nrow) {
+  stop("The two files have different dimensions (columns or rows).")
+}
+if (!identical(p1$questions, p2$questions)) {
+  warning("Header names differ between files; matching columns by position.")
+  # remap file 2's question names onto file 1's by position
+  map <- setNames(p1$questions, p2$questions)
+  p2$segs$question   <- unname(map[p2$segs$question])
+  p2$cleans$question <- unname(map[p2$cleans$question])
+}
+questions <- p1$questions
+
+# are cells able to be compared?
+cells <- inner_join(p1$cleans, p2$cleans, by = c("question", "respondent"),
+                    suffix = c("_1", "_2")) %>%
+  mutate(
+    same_text = str_squish(clean_1) == str_squish(clean_2),
+    reason = case_when(
+      !ok_1 & !ok_2 ~ "unbalanced brackets in both files",
+      !ok_1         ~ "unbalanced brackets in file 1",
+      !ok_2         ~ "unbalanced brackets in file 2",
+      !same_text    ~ "underlying response text differs between files",
+      TRUE          ~ NA_character_
+    )
+  )
+
+# if there are cells with mismatched brackets, we don't consider them
+skipped <- cells %>% filter(!is.na(reason)) %>% select(question, respondent, reason)
+valid   <- cells %>% filter(is.na(reason))
+valid_key <- paste(valid$question, valid$respondent, sep = "\r")
+
+if (nrow(skipped) > 0) {
+  message(nrow(skipped), " cell(s) skipped (see 'Skipped cells' sheet in the output).")
+}
+
+clean_lookup <- setNames(valid$clean_1, valid_key)
+
+keep <- function(segs) segs[paste(segs$question, segs$respondent, sep = "\r") %in% valid_key, ]
+s1 <- keep(p1$segs)
+s2 <- keep(p2$segs)
+
+
+
+
+# client decisions
+decisions <- if (file.exists(DECISIONS_CSV)) {
+  read_csv(DECISIONS_CSV, col_types = cols(.default = col_character()), show_col_types = FALSE)
+} else {
+  tibble(key = character(), decision = character())
+}
+dec_lookup <- setNames(decisions$decision, decisions$key)
+
+stdin_con <- NULL
+
+
+# takes prompt from readline or std::in and cats it
+ask <- function(prompt) {
+  if (interactive()) return(readline(prompt))
+  if (is.null(stdin_con)) { stdin_con <<- file("stdin"); open(stdin_con) }
+  cat(prompt)
+  ans <- readLines(stdin_con, n = 1)
+  if (length(ans) == 0) stop("No input available (stdin closed).")
+  ans
+}
+
+mark <- function(text, s, e) {
+  paste0(substr(text, 1, s - 1), ">>", substr(text, s, e), "<<", substr(text, e + 1, nchar(text)))
+}
+
+
+# prompts the client in the console to mark an interval as
+# the same code (agreement) or not (discrepancy).
+prompt_client <- function(q, r, code, a, b, iou, clean) {
+  key <- paste(q, r, code, a$start, a$end, b$start, b$end, sep = "|")
+  if (key %in% names(dec_lookup)) return(dec_lookup[[key]] == "y")
+  
+  cat("\n----------------------------------------------------------\n")
+  cat(sprintf("Question: %s | Respondent: %d | Code: %s | overlap (IoU): %.2f\n",
+              q, r, toupper(code), iou))
+  cat("Coder 1: ", mark(clean, a$start, a$end), "\n", sep = "")
+  cat("Coder 2: ", mark(clean, b$start, b$end), "\n", sep = "")
+  repeat {
+    ans <- tolower(trimws(ask("Count as the same code? [y]es / [n]o / [q]uit and save: ")))
+    if (ans %in% c("y", "n")) break
+    if (ans == "q") stop("Quit by user. Decisions so far are saved; rerun to resume.")
+    cat("Please enter y, n, or q.\n")
+  }
+  dec_lookup[[key]] <<- ans
+  write_csv(tibble(key = names(dec_lookup), decision = unname(dec_lookup)), DECISIONS_CSV)
+  ans == "y"
+}
+
+
+
+
+# takes in the code intervals from file 1 and file b and pairs them together
+# one-to-one. returns the pairs, a list of leftover intervals from a, and
+# a list of leftover intervals from b
+pair_spans <- function(a, b) {
+  if (nrow(a) == 0 || nrow(b) == 0) {
+    return(list(pairs = NULL, un_a = seq_len(nrow(a)), un_b = seq_len(nrow(b))))
+  }
+  inter <- outer(seq_len(nrow(a)), seq_len(nrow(b)), function(i, j)
+    pmax(0, pmin(a$end[i], b$end[j]) - pmax(a$start[i], b$start[j]) + 1))
+  len_a <- a$end - a$start + 1
+  len_b <- b$end - b$start + 1
+  union <- outer(len_a, len_b, "+") - inter
+  iou <- inter / union  # computes overlap / union
+  
+  cand <- which(iou >= IOU_AUTO_NO & iou > 0, arr.ind = TRUE)
+  if (nrow(cand) > 0) cand <- cand[order(-iou[cand]), , drop = FALSE]
+  
+  used_a <- integer(0); used_b <- integer(0); pairs <- list()
+  for (m in seq_len(nrow(cand))) {
+    i <- cand[m, 1]; j <- cand[m, 2]
+    if (i %in% used_a || j %in% used_b) next
+    used_a <- c(used_a, i); used_b <- c(used_b, j)
+    pairs[[length(pairs) + 1]] <- list(i = i, j = j, iou = iou[i, j])
+  }
+  list(pairs = pairs,
+       un_a = setdiff(seq_len(nrow(a)), used_a),
+       un_b = setdiff(seq_len(nrow(b)), used_b))
+}
+
+
+
+events <- list()
+
+
+
+add_event <- function(q, r, code, kind, total, adj, strict, detail = "") {
+  events[[length(events) + 1]] <<- tibble(
+    question = q, respondent = r, code = code, kind = kind,
+    total = total, score_adjudicated = adj, score_strict = strict, detail = detail)
+}
+
+
+
+keys <- bind_rows(s1, s2) %>%
+  distinct(question, respondent, code) %>%
+  mutate(question = factor(question, levels = questions)) %>%
+  arrange(question, respondent, code) %>%
+  mutate(question = as.character(question))
+
+
+split1 <- split(s1, paste(s1$question, s1$respondent, s1$code, sep = "\r"))
+split2 <- split(s2, paste(s2$question, s2$respondent, s2$code, sep = "\r"))
+
+
+
+for (g in seq_len(nrow(keys))) {
+  q <- keys$question[g]; r <- keys$respondent[g]; code <- keys$code[g]
+  k <- paste(q, r, code, sep = "\r")
+  a <- split1[[k]]; if (is.null(a)) a <- s1[0, ]
+  b <- split2[[k]]; if (is.null(b)) b <- s2[0, ]
+  clean <- clean_lookup[[paste(q, r, sep = "\r")]]
+  
+  res <- pair_spans(a, b)
+  
+  for (p in res$pairs) {
+    ai <- a[p$i, ]; bj <- b[p$j, ]
+    detail <- sprintf("c1 [%d-%d] '%s' | c2 [%d-%d] '%s' | IoU %.2f",
+                      ai$start, ai$end, ai$text, bj$start, bj$end, bj$text, p$iou)
+    if (ai$start == bj$start && ai$end == bj$end) {
+      add_event(q, r, code, "exact", 2, 2, 2, detail)
+    } else if (p$iou >= IOU_AUTO_YES) {
+      add_event(q, r, code, "auto_overlap_agree", 2, 2, 0, detail)
+    } else if (prompt_client(q, r, code, ai, bj, p$iou, clean)) {
+      add_event(q, r, code, "client_agree", 2, 2, 0, detail)
+    } else {
+      add_event(q, r, code, "client_disagree", 2, 0, 0, detail)   # 0/1 for each coder
+    }
+  }
+  # unmatched spans: one discrepancy (0/1) each. This also covers scenario 3
+  # (different codes on the same text): each code gets its own 0/1.
+  for (i in res$un_a) add_event(q, r, code, "unmatched_c1", 1, 0, 0,
+                                sprintf("c1 [%d-%d] '%s'", a$start[i], a$end[i], a$text[i]))
+  for (j in res$un_b) add_event(q, r, code, "unmatched_c2", 1, 0, 0,
+                                sprintf("c2 [%d-%d] '%s'", b$start[j], b$end[j], b$text[j]))
+}
+
+events <- bind_rows(events)
+if (nrow(events) == 0) stop("No codes found in the comparable cells.")
+
+
+
+
+# compute IRR matrices
+build_matrix <- function(events, score_col, value = c("pct", "total")) {
+  value <- match.arg(value)
+  ev <- events %>% mutate(score = .data[[score_col]])
+  sm <- function(d) summarise(d, score = sum(score), total = sum(total), .groups = "drop")
+  
+  all <- bind_rows(
+    ev %>% group_by(code, question) %>% sm(),
+    ev %>% group_by(code) %>% sm() %>% mutate(question = "ALL"),
+    ev %>% group_by(question) %>% sm() %>% mutate(code = "ALL"),
+    ev %>% sm() %>% mutate(code = "ALL", question = "ALL")
+  ) %>%
+    mutate(pct = score / total,
+           question = factor(question, levels = c(questions, "ALL")),
+           code = factor(code, levels = c(sort(setdiff(unique(code), "ALL")), "ALL")))
+  
+  all %>%
+    select(code, question, v = all_of(value)) %>%
+    pivot_wider(names_from = question, values_from = v, names_sort = TRUE) %>%
+    arrange(code) %>%
+    mutate(code = toupper(as.character(code)))
+}
+
+m_adj    <- build_matrix(events, "score_adjudicated", "pct")
+m_strict <- build_matrix(events, "score_strict", "pct")
+m_counts <- build_matrix(events, "score_adjudicated", "total")
+
+
+# join tables by question, respondent, code
+questions <- t1[t2, on = ]
