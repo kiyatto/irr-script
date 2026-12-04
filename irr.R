@@ -4,14 +4,18 @@
 # Note: this script was designed by Kat Ong and implemented with the help of Claude and R documentation
 
 suppressPackageStartupMessages({
-  library(tidyverse)
+  library(dplyr)
+  library(tidyr)
+  library(readr)
+  library(tibble)
+  library(stringr)
 })
 
 IRR_TARGET    <- 0.85  # threshold for codes that meet IRR
 IOU_AUTO_YES  <- 0.80  # if overlap > this, automatic match
 IOU_AUTO_NO   <- 0.20  # if overlap <  this, automatic discrepancy
 DECISIONS_CSV <- "irr_decisions.csv"
-RESULTS_XLSX  <- "irr_results.xlsx"
+OUT_PREFIX    <- "irr_results"
 
 
 # check args / usage
@@ -93,14 +97,41 @@ parse_cell <- function(txt) {
   )
 }
 
+# gets rid of ALL blank rows and columns
+trim_block <- function(m, path) {
+  m[is.na(m)] <- ""
+  blank <- matrix(!nzchar(trimws(m)), nrow = nrow(m), ncol = ncol(m))
+  
+  keep_cols <- which(colSums(!blank) > 0)
+  if (length(keep_cols) < 1) stop(path, ": no data found.")
+  
+  row_blank <- rowSums(!blank[, keep_cols, drop = FALSE]) == 0
+  if (row_blank[1]) stop(path, ": the first row (the header) is blank.")
+  keep_rows <- which(!row_blank)
+  if (length(keep_rows) < 2) stop(path, ": need a header row and at least one response row.")
+  
+  message(sprintf("%s: read %d rows x %d columns; kept %d responses x %d questions (removed %d blank row(s), %d blank column(s)).",
+                  basename(path), nrow(m), ncol(m), length(keep_rows) - 1L, length(keep_cols),
+                  nrow(m) - length(keep_rows), ncol(m) - length(keep_cols)))
+  m[keep_rows, keep_cols, drop = FALSE]
+}
+
+
+
 # runs parse_cell() on all cells in the file
 # and constructs a table of intervals + a table of the clean text w/out markup
 parse_file <- function(path) {
-  df <- read_csv(path, col_types = cols(.default = col_character()),
-                 na = character(), name_repair = "minimal", show_col_types = FALSE)
-  questions <- make.unique(names(df))
-  segs <- list(); cleans <- list()
+  raw <- read_csv(path, col_names = FALSE, col_types = cols(.default = col_character()),
+                  na = character(), show_col_types = FALSE)
+  m <- trim_block(as.matrix(raw), path)
   
+  questions <- trimws(m[1, ])
+  questions[!nzchar(questions)] <- paste0("Q", which(!nzchar(questions)))  # blank headers
+  questions <- make.unique(questions)
+  df <- as.data.frame(m[-1, , drop = FALSE], stringsAsFactors = FALSE)
+  names(df) <- questions
+  
+  segs <- list(); cleans <- list()
   for (j in seq_along(df)) {
     for (r in seq_len(nrow(df))) {
       p <- parse_cell(df[[j]][r])
@@ -130,6 +161,8 @@ p2 <- parse_file(f2)
 
 # validity checks
 if (length(p1$questions) != length(p2$questions) || p1$nrow != p2$nrow) {
+  cat("file 1 dim:", length(p1$questions), ",", p1$nrow, "\n")
+  cat("file 2 dim:", length(p2$questions), ",", p2$nrow, "\n")
   stop("The two files have different dimensions (columns or rows).")
 }
 if (!identical(p1$questions, p2$questions)) {
@@ -316,6 +349,7 @@ if (nrow(events) == 0) stop("No codes found in the comparable cells.")
 
 
 
+
 # compute IRR matrices
 build_matrix <- function(events, score_col, value = c("pct", "total")) {
   value <- match.arg(value)
@@ -344,5 +378,67 @@ m_strict <- build_matrix(events, "score_strict", "pct")
 m_counts <- build_matrix(events, "score_adjudicated", "total")
 
 
-# join tables by question, respondent, code
-questions <- t1[t2, on = ]
+
+
+
+# output csvs
+fmt_matrix <- function(m) {
+  m %>% mutate(across(-code, ~ case_when(
+    is.na(.x)         ~ "",
+    .x < IRR_TARGET   ~ sprintf("%.1f%% *", .x * 100),
+    TRUE              ~ sprintf("%.1f%%", .x * 100))))
+}
+
+summarise_long <- function(events) {
+  sm <- function(d) summarise(d,
+                              instances = sum(total),
+                              agreement_adjudicated = sum(score_adjudicated) / sum(total),
+                              agreement_strict = sum(score_strict) / sum(total),
+                              .groups = "drop")
+  bind_rows(
+    events %>% group_by(code, question) %>% sm(),
+    events %>% group_by(code) %>% sm() %>% mutate(question = "ALL"),
+    events %>% group_by(question) %>% sm() %>% mutate(code = "ALL"),
+    events %>% sm() %>% mutate(code = "ALL", question = "ALL")
+  ) %>%
+    mutate(question = factor(question, levels = c(questions, "ALL")),
+           code = factor(code, levels = c(sort(setdiff(unique(code), "ALL")), "ALL"))) %>%
+    arrange(code, question) %>%
+    mutate(code = toupper(as.character(code)),
+           question = as.character(question),
+           below_target = agreement_adjudicated < IRR_TARGET)
+}
+
+out_files <- c(
+  matrix_adjudicated = paste0(OUT_PREFIX, "_matrix_adjudicated.csv"),
+  matrix_strict      = paste0(OUT_PREFIX, "_matrix_strict.csv"),
+  instances          = paste0(OUT_PREFIX, "_instances.csv"),
+  summary            = paste0(OUT_PREFIX, "_summary.csv"),
+  event_log          = paste0(OUT_PREFIX, "_event_log.csv"),
+  skipped_cells      = paste0(OUT_PREFIX, "_skipped_cells.csv")
+)
+
+write_csv(fmt_matrix(m_adj),    out_files[["matrix_adjudicated"]])
+write_csv(fmt_matrix(m_strict), out_files[["matrix_strict"]])
+write_csv(m_counts,             out_files[["instances"]], na = "")
+write_csv(summarise_long(events), out_files[["summary"]])
+write_csv(events,               out_files[["event_log"]])
+write_csv(skipped,              out_files[["skipped_cells"]])
+
+
+
+
+
+# console output
+cat("\n=== Agreement by code (adjudicated) ===\n")
+by_code <- events %>%
+  group_by(code) %>%
+  summarise(agreement = sum(score_adjudicated) / sum(total),
+            strict = sum(score_strict) / sum(total),
+            instances = sum(total), .groups = "drop") %>%
+  mutate(code = toupper(code),
+         below_target = ifelse(agreement < IRR_TARGET, "<-- below target", ""))
+print(as.data.frame(by_code), row.names = FALSE, digits = 3)
+
+cat("\nManually adjudicated pairs:", sum(events$kind %in% c("client_agree", "client_disagree")), "\n")
+cat("Results written to:\n", paste0("  ", out_files, collapse = "\n"), "\n", sep = "")
