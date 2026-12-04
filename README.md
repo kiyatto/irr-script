@@ -2,7 +2,7 @@
 
 A partially-working script for IRR!
 
-Usage: Rscript irr.R file1.csv file2.csv
+Usage: `Rscript irr.R file1.csv file2.csv`
 *You may have to install the following R libraries: dplyr, tidyr, readr, tibble, stringr
 
 This script is quite picky with the files it accepts. 
